@@ -1,0 +1,27 @@
+{
+ "name": "مكتبة أنس للمستلزمات العصرية",
+ "short_name": "مكتبة أنس",
+ "description": "تصفح منتجات مكتبة أنس وأرسل طلبك",
+ "lang": "ar",
+ "dir": "rtl",
+ "start_url": "./",
+ "scope": "./",
+ "display": "standalone",
+ "orientation": "portrait",
+ "background_color": "#f1f5f9",
+ "theme_color": "#1e3a8a",
+ "icons": [
+  {
+   "src": "icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png",
+   "purpose": "any maskable"
+  },
+  {
+   "src": "icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "any maskable"
+  }
+ ]
+}

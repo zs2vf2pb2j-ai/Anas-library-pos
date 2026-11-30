@@ -66,6 +66,14 @@ service cloud.firestore {
       allow create: if seller();
     }
     match /meta/backup { allow read, write: if isAdmin(); }
+    match /audit/{id} {
+      allow create: if staff();
+      allow read: if isAdmin();
+    }
+    match /settings/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
     match /meta/pcounter { allow read, write: if stocker(); }
     match /customers/{id} {
       allow read, create: if seller();
@@ -86,6 +94,7 @@ service cloud.firestore {
       allow get: if true;
       allow list: if staff();
       allow create: if id.matches('[a-z0-9]{20,40}')
+        && !(exists(/databases/$(db)/documents/settings/main) && get(/databases/$(db)/documents/settings/main).data.get('ordersOff', false) == true)
         && request.resource.data.keys().hasOnly(['name', 'phone', 'method', 'address', 'notes', 'items', 'estimate', 'status', 'day', 'createdAt'])
         && request.resource.data.status == 'جديد'
         && request.resource.data.name is string && request.resource.data.name.size() <= 80
