@@ -1,106 +1,236 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
+    // ---------- الهوية: كل جهاز له uid مجهول، ودوره يُقرأ من devices/{uid} ----------
     function signed() { return request.auth != null; }
-    function role() {
-      return signed() && exists(/databases/$(db)/documents/users/$(request.auth.uid))
-        ? get(/databases/$(db)/documents/users/$(request.auth.uid)).data.role : 'none';
-    }
+    function dref() { return /databases/$(db)/documents/devices/$(request.auth.uid); }
+    function dev() { return get(dref()).data; }
+    function role() { return signed() && exists(dref()) && dev().active == true ? dev().role : 'none'; }
     function isAdmin() { return role() == 'admin'; }
+    // صلاحيات تفصيلية لكل جهاز تُقرأ من سجل الجهاز (لا من المتصفح)؛ المدير له كل شيء
+    function can(p) { return isAdmin() || (role() != 'none' && dev().get('perms', {}).get(p, false) == true); }
     function staff() { return role() in ['admin', 'cashier', 'storekeeper']; }
     function seller() { return role() in ['admin', 'cashier']; }
     function stocker() { return role() in ['admin', 'storekeeper']; }
+    // الحساب الرئيسي (إيميل حقيقي) مسجّل في meta/owner مرة واحدة فقط
+    function isOwner() { return signed() && getAfter(/databases/$(db)/documents/meta/owner).data.uid == request.auth.uid; }
     function only(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
-
-    match /users/{uid} {
-      allow get: if signed() && (request.auth.uid == uid || isAdmin());
-      allow list: if isAdmin();
-      // أي مستخدم جديد ينشئ حسابه "pending" فقط. أول مدير يُنشأ مرة واحدة فقط (قبل وجود meta/bootstrap)
-      allow create: if signed() && request.auth.uid == uid
-        && request.resource.data.keys().hasOnly(['username', 'role', 'createdAt'])
-        && (request.resource.data.role == 'pending'
-            || (request.resource.data.role == 'admin'
-                && !exists(/databases/$(db)/documents/meta/bootstrap)));
-      allow update: if isAdmin() && only(['role']);
+    function keysIn(keys) { return request.resource.data.keys().hasOnly(keys); }
+    // كل سجل عملية يحمل uid الجهاز واسم نقطة البيع المعتمد له
+    function stamp() { return request.resource.data.dev == request.auth.uid && request.resource.data.by == dev().pos; }
+    // تغيير رصيد منتج يلزمه سجل حركة في نفس العملية، فرقُ كميته = فرق الرصيد، من الجهاز نفسه
+    function mvOk() {
+      let m = getAfter(/databases/$(db)/documents/movements/$(request.resource.data.lastMv)).data;
+      return request.resource.data.stock >= 0 && m.pid == resource.id && m.dev == request.auth.uid
+        && math.abs(m.qty - (request.resource.data.stock - resource.data.stock)) < 0.0005;
     }
-    match /meta/bootstrap {
-      allow get: if signed();
-      allow create: if signed() && !exists(/databases/$(db)/documents/meta/bootstrap)
-        && getAfter(/databases/$(db)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    // تغيير رصيد عميل/مورد يلزمه قيد في دفتر الحسابات بنفس الفرق
+    function lgOk(party) {
+      let l = getAfter(/databases/$(db)/documents/ledger/$(request.resource.data.lastLg)).data;
+      return l.party == party && l.pid == resource.id && l.dev == request.auth.uid
+        && math.abs(l.amount - (request.resource.data.balance - resource.data.balance)) < 0.005
+        && request.resource.data.balance >= 0;
     }
-    match /meta/counters { allow read, write: if seller(); }
 
-    // الكتالوج العام للعملاء: بلا تكلفة ولا كميات
+    match /devices/{d} {
+      allow get: if signed() && (request.auth.uid == d || isAdmin() || isOwner());
+      allow list: if isAdmin() || isOwner();
+      allow create: if isOwner() && keysIn(['role', 'pos', 'label', 'active', 'createdAt', 'perms', 'replaces'])
+        && request.resource.data.role in ['admin', 'cashier', 'storekeeper'] && request.resource.data.active == true
+        && request.resource.data.pos is string && request.resource.data.pos.size() > 0 && request.resource.data.pos.size() <= 30
+        && request.resource.data.label is string && request.resource.data.label.size() <= 40
+        && (!('perms' in request.resource.data) || request.resource.data.perms.keys().hasOnly(['dash', 'pos', 'sales', 'orders', 'prods', 'pur', 'cust', 'disc', 'credit', 'ret', 'adj']))
+        // إعادة ربط جهاز مفقود: لا يُنشأ إلا لنقطة بيع قديمة أُوقفت في نفس العملية وبالاسم نفسه (فلا تتكرر نقطة نشطة)
+        && (!('replaces' in request.resource.data)
+            || (getAfter(/databases/$(db)/documents/devices/$(request.resource.data.replaces)).data.active == false
+                && getAfter(/databases/$(db)/documents/devices/$(request.resource.data.replaces)).data.pos == request.resource.data.pos));
+      allow update: if isOwner() && only(['active', 'replacedBy']) && request.resource.data.active == false;
+      // المدير يعدّل الأجهزة الأخرى فقط (لا يعدّل جهازه بنفسه)
+      allow update: if isAdmin() && request.auth.uid != d && only(['role', 'pos', 'label', 'active', 'perms'])
+        && (!('replacedBy' in resource.data) || request.resource.data.active == false)
+        && (!('perms' in request.resource.data) || request.resource.data.perms.keys().hasOnly(['dash', 'pos', 'sales', 'orders', 'prods', 'pur', 'cust', 'disc', 'credit', 'ret', 'adj']))
+        && request.resource.data.role in ['admin', 'cashier', 'storekeeper']
+        && request.resource.data.pos is string && request.resource.data.pos.size() > 0 && request.resource.data.pos.size() <= 30
+        && request.resource.data.label is string && request.resource.data.label.size() <= 40;
+    }
+    match /users/{u} { allow read: if isAdmin(); allow write: if false; }   // سجلات قديمة محفوظة، غير مستخدمة
+
+    match /meta/owner {
+      // لا تُكشف هوية/بريد الحساب الرئيسي للأجهزة المجهولة
+      allow get: if signed() && request.auth.token.firebase.sign_in_provider == 'password';
+      allow create: if signed() && request.auth.token.firebase.sign_in_provider == 'password'
+        && !exists(/databases/$(db)/documents/meta/owner)
+        && keysIn(['uid', 'email', 'at']) && request.resource.data.uid == request.auth.uid;
+    }
+    match /meta/devcounter {
+      allow read: if signed();
+      allow create: if isOwner() && request.resource.data.n == 1;
+      allow update: if isOwner() && request.resource.data.n == resource.data.n + 1;
+    }
+    match /meta/counters {
+      allow read: if seller();
+      allow create: if seller() && request.resource.data.sales == 1001;
+      allow update: if seller() && request.resource.data.sales == resource.data.sales + 1;
+    }
+    match /meta/pcounter {
+      allow read: if stocker();
+      allow create: if stocker() && request.resource.data.n == 101;
+      allow update: if stocker() && request.resource.data.n == resource.data.n + 1;
+    }
+    match /meta/backup { allow read, write: if isAdmin(); }
+    match /settings/{id} { allow read: if true; allow write: if isAdmin(); }
+
     match /catalog/{id} {
       allow read: if resource.data.show == true || staff();
-      allow create, delete: if stocker();
-      allow update: if stocker() || (seller() && only(['inStock']));
+      allow create, delete: if stocker() && can('prods');
+      allow update: if (stocker() && (can('prods') || can('pur'))) || (seller() && only(['inStock']));
     }
     match /products/{id} {
       allow read: if staff();
-      allow create: if stocker();
-      allow update: if stocker() || (seller() && only(['stock', 'updatedAt']));
+      allow create: if stocker() && can('prods') && request.resource.data.stock >= 0
+        && request.resource.data.sellPrice >= 0 && request.resource.data.costPrice >= 0
+        && (request.resource.data.stock == 0
+            || (getAfter(/databases/$(db)/documents/movements/$(request.resource.data.lastMv)).data.pid == id
+                && math.abs(getAfter(/databases/$(db)/documents/movements/$(request.resource.data.lastMv)).data.qty - request.resource.data.stock) < 0.0005
+                && getAfter(/databases/$(db)/documents/movements/$(request.resource.data.lastMv)).data.dev == request.auth.uid));
+      allow update: if (stocker() && (can('prods') || can('pur')) && request.resource.data.sellPrice >= 0 && request.resource.data.costPrice >= 0
+                        && (request.resource.data.stock == resource.data.stock || mvOk()))
+                    || (seller() && can('pos') && only(['stock', 'lastMv', 'updatedAt']) && mvOk());
     }
     match /movements/{id} {
-      allow read: if staff();
-      allow create: if staff();
+      allow read: if staff() && can('prods');
+      allow create: if staff() && stamp() && keysIn(['pid', 'name', 'type', 'qty', 'ref', 'by', 'dev', 'createdAt'])
+        && request.resource.data.qty is number && request.resource.data.qty != 0
+        && (request.resource.data.type != 'تسوية' || can('adj'))
+        && (role() in ['admin', 'storekeeper']
+            || (request.resource.data.type == 'صرف مبيعات' && request.resource.data.qty < 0)
+            || (request.resource.data.type == 'مرتجع مبيعات' && request.resource.data.qty > 0));
     }
     match /sales/{id} {
-      allow read: if seller();
-      allow create: if seller()
+      allow read: if seller() && (can('sales') || can('pos'));
+      allow create: if seller() && can('pos') && stamp()
+        && keysIn(['invoiceNo', 'day', 'items', 'subtotal', 'discount', 'total', 'paid', 'cashPaid', 'elecPaid', 'method', 'remaining', 'customer', 'custId', 'by', 'dev', 'createdAt'])
+        && request.resource.data.items is list && request.resource.data.items.size() >= 1 && request.resource.data.items.size() <= 15
+        && request.resource.data.subtotal > 0 && request.resource.data.discount >= 0
+        && request.resource.data.discount <= request.resource.data.subtotal
         && math.abs(request.resource.data.total - (request.resource.data.subtotal - request.resource.data.discount)) < 0.01
-        && request.resource.data.paid <= request.resource.data.total
-        && request.resource.data.discount >= 0
-        && (request.resource.data.discount == 0 || isAdmin());
-      // المرتجعات تعدّل فقط ما أُرجع والمتبقي على الفاتورة
-      allow update: if seller() && only(['returned', 'remaining']);
+        && request.resource.data.method in ['نقدي', 'إلكتروني', 'مختلط']
+        && request.resource.data.cashPaid >= 0 && request.resource.data.elecPaid >= 0
+        && math.abs(request.resource.data.paid - (request.resource.data.cashPaid + request.resource.data.elecPaid)) < 0.01
+        && request.resource.data.paid >= 0 && request.resource.data.paid <= request.resource.data.total
+        && math.abs(request.resource.data.remaining - (request.resource.data.total - request.resource.data.paid)) < 0.01
+        && (request.resource.data.discount == 0 || can('disc'))
+        && (request.resource.data.remaining == 0 || can('credit'));
+      allow update: if seller() && can('ret') && only(['returned', 'remaining'])
+        && request.resource.data.remaining >= 0 && request.resource.data.remaining <= resource.data.remaining;
     }
     match /returns/{id} {
-      allow read, create: if seller();
-    }
-    match /expenses/{id} {
-      allow read, create: if isAdmin();
+      allow read: if seller() && can('sales');
+      allow create: if seller() && can('ret') && stamp()
+        && keysIn(['saleId', 'invoiceNo', 'items', 'value', 'cashOut', 'day', 'by', 'dev', 'createdAt'])
+        && request.resource.data.value >= 0 && request.resource.data.cashOut >= 0
+        && request.resource.data.cashOut <= request.resource.data.value
+        // لا مرتجع بلا فاتورة أصلية موجودة، وتُحدَّث كمياتها المرتجعة في نفس العملية
+        && exists(/databases/$(db)/documents/sales/$(request.resource.data.saleId))
+        && getAfter(/databases/$(db)/documents/sales/$(request.resource.data.saleId)).data.returned
+           != get(/databases/$(db)/documents/sales/$(request.resource.data.saleId)).data.get('returned', {});
     }
     match /cash/{id} {
       allow read: if isAdmin();
-      allow create: if seller();
+      // نقدية الكاشير مرتبطة بمستند يبرّرها (فاتورة / قيد تحصيل / مرتجع) من الجهاز نفسه وبالمبلغ نفسه
+      allow create: if seller() && stamp() && keysIn(['type', 'amount', 'dir', 'ref', 'by', 'dev', 'createdAt', 'sid', 'lg', 'rid', 'ch'])
+        && request.resource.data.get('ch', 'c') in ['c', 'e']
+        && request.resource.data.amount is number && request.resource.data.amount > 0
+        && request.resource.data.dir in ['in', 'out']
+        && (isAdmin()
+            || (request.resource.data.type == 'مبيعات' && request.resource.data.dir == 'in'
+                && ((request.resource.data.get('ch', 'c') == 'c' && getAfter(/databases/$(db)/documents/sales/$(request.resource.data.sid)).data.cashPaid == request.resource.data.amount)
+                    || (request.resource.data.get('ch', 'c') == 'e' && getAfter(/databases/$(db)/documents/sales/$(request.resource.data.sid)).data.elecPaid == request.resource.data.amount))
+                && getAfter(/databases/$(db)/documents/sales/$(request.resource.data.sid)).data.dev == request.auth.uid)
+            || (request.resource.data.type == 'تحصيل عميل' && request.resource.data.dir == 'in'
+                && getAfter(/databases/$(db)/documents/ledger/$(request.resource.data.lg)).data.amount == -request.resource.data.amount
+                && getAfter(/databases/$(db)/documents/ledger/$(request.resource.data.lg)).data.party == 'c'
+                && getAfter(/databases/$(db)/documents/ledger/$(request.resource.data.lg)).data.dev == request.auth.uid)
+            || (request.resource.data.type == 'مرتجع' && request.resource.data.dir == 'out'
+                && getAfter(/databases/$(db)/documents/returns/$(request.resource.data.rid)).data.cashOut == request.resource.data.amount
+                && getAfter(/databases/$(db)/documents/returns/$(request.resource.data.rid)).data.dev == request.auth.uid));
     }
-    match /meta/backup { allow read, write: if isAdmin(); }
-    match /audit/{id} {
-      allow create: if staff();
+    match /preturns/{id} {
       allow read: if isAdmin();
+      allow create: if isAdmin() && stamp() && keysIn(['purchaseId', 'no', 'items', 'value', 'cashIn', 'day', 'by', 'dev', 'createdAt'])
+        && request.resource.data.value >= 0 && request.resource.data.cashIn >= 0 && request.resource.data.cashIn <= request.resource.data.value
+        && exists(/databases/$(db)/documents/purchases/$(request.resource.data.purchaseId))
+        && getAfter(/databases/$(db)/documents/purchases/$(request.resource.data.purchaseId)).data.returned
+           != get(/databases/$(db)/documents/purchases/$(request.resource.data.purchaseId)).data.get('returned', {});
     }
-    match /settings/{id} {
-      allow read: if true;
-      allow write: if isAdmin();
+    match /expenses/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && stamp() && keysIn(['cat', 'amount', 'note', 'day', 'by', 'dev', 'createdAt'])
+        && request.resource.data.amount is number && request.resource.data.amount > 0;
     }
-    match /meta/pcounter { allow read, write: if stocker(); }
     match /customers/{id} {
-      allow read, create: if seller();
-      allow update: if isAdmin() || (seller() && only(['balance']));
+      allow read: if seller() && (can('cust') || can('pos'));
+      allow create: if seller() && can('cust') && keysIn(['name', 'phone', 'balance', 'createdAt', 'lastLg'])
+        && (request.resource.data.balance == 0
+            || (isAdmin() && request.resource.data.balance > 0
+                && getAfter(/databases/$(db)/documents/ledger/$(request.resource.data.lastLg)).data.amount == request.resource.data.balance));
+      allow update: if isAdmin() || (seller() && (can('cust') || can('pos')) && only(['balance', 'lastLg']) && lgOk('c'));
     }
     match /suppliers/{id} {
-      allow read: if stocker();
-      allow create: if isAdmin();
-      allow update: if isAdmin() || (role() == 'storekeeper' && only(['balance']));
+      allow read: if stocker() && can('pur');
+      allow create: if isAdmin() && keysIn(['name', 'phone', 'balance', 'createdAt', 'lastLg'])
+        && (request.resource.data.balance == 0
+            || (request.resource.data.balance > 0
+                && getAfter(/databases/$(db)/documents/ledger/$(request.resource.data.lastLg)).data.amount == request.resource.data.balance));
+      allow update: if isAdmin() || (role() == 'storekeeper' && can('pur') && only(['balance', 'lastLg']) && lgOk('s')
+                                     && request.resource.data.balance > resource.data.balance);
     }
-    match /purchases/{id} { allow read, create: if stocker(); }
     match /ledger/{id} {
-      allow read: if isAdmin() || (resource.data.party == 'c' && seller());
-      allow create: if seller() || stocker();
+      allow read: if isAdmin() || (resource.data.party == 'c' && seller() && can('cust'));
+      allow create: if stamp() && keysIn(['party', 'pid', 'type', 'amount', 'ref', 'day', 'by', 'dev', 'createdAt'])
+        && request.resource.data.amount is number && request.resource.data.amount != 0
+        && request.resource.data.party in ['c', 's']
+        && (isAdmin()
+            || (request.resource.data.party == 'c' && role() == 'cashier')
+            || (request.resource.data.party == 's' && role() == 'storekeeper' && request.resource.data.amount > 0));
+    }
+    match /purchases/{id} {
+      allow read: if stocker() && can('pur');
+      allow create: if stocker() && can('pur') && stamp()
+        && keysIn(['no', 'supplierId', 'items', 'total', 'paid', 'remaining', 'day', 'by', 'dev', 'createdAt'])
+        && request.resource.data.items is list && request.resource.data.items.size() >= 1 && request.resource.data.items.size() <= 15
+        && request.resource.data.total >= 0 && request.resource.data.paid >= 0 && request.resource.data.paid <= request.resource.data.total
+        && math.abs(request.resource.data.remaining - (request.resource.data.total - request.resource.data.paid)) < 0.01
+        && (request.resource.data.paid == 0 || isAdmin());
+      // مرتجع المشتريات (للمدير): يعدّل الكميات المرتجعة والمتبقي فقط ولا يزيد المتبقي
+      allow update: if isAdmin() && only(['returned', 'remaining'])
+        && request.resource.data.remaining >= 0 && request.resource.data.remaining <= resource.data.remaining;
+    }
+    // فهرس تفرد الباركود: معرّف المستند = الباركود، فلا يُنشأ مرتين (لا تعديل؛ الحذف ثم الإنشاء لمن يملك صلاحية المنتجات)
+    match /barcodes/{b} {
+      allow read: if staff();
+      allow create: if stocker() && can('prods') && keysIn(['pid']) && request.resource.data.pid is string;
+      allow delete: if stocker() && can('prods');
+    }
+    match /audit/{id} {
+      allow read: if isAdmin();
+      allow create: if staff() && stamp() && keysIn(['a', 'ref', 'by', 'dev', 'createdAt'])
+        && request.resource.data.a is string && request.resource.data.a.size() <= 100;
     }
     match /orders/{id} {
-      // العميل ينشئ طلبًا بكود عشوائي طويل، ويقرأه فقط من يعرف الكود
-      allow get: if true;
-      allow list: if staff();
+      allow get: if true;   // العميل يتابع طلبه بكود عشوائي طويل لا يُخمَّن
+      allow list: if staff() && can('orders');
       allow create: if id.matches('[a-z0-9]{20,40}')
         && !(exists(/databases/$(db)/documents/settings/main) && get(/databases/$(db)/documents/settings/main).data.get('ordersOff', false) == true)
-        && request.resource.data.keys().hasOnly(['name', 'phone', 'method', 'address', 'notes', 'items', 'estimate', 'status', 'day', 'createdAt'])
-        && request.resource.data.status == 'جديد'
+        && keysIn(['name', 'phone', 'method', 'address', 'notes', 'items', 'estimate', 'status', 'day', 'createdAt'])
+        && request.resource.data.status == 'جديد' && request.resource.data.estimate is number && request.resource.data.estimate >= 0
         && request.resource.data.name is string && request.resource.data.name.size() <= 80
         && request.resource.data.phone is string && request.resource.data.phone.size() <= 20
         && request.resource.data.items is list && request.resource.data.items.size() > 0 && request.resource.data.items.size() <= 30;
-      allow update: if seller();
+      // لا يصير "مكتمل" إلا إذا أُنشئت فاتورة الطلب في نفس العملية
+      allow update: if seller() && can('orders') && only(['status', 'reason', 'by', 'dev', 'updatedAt', 'invoiceNo'])
+        && request.resource.data.status in ['قيد المراجعة', 'مقبول', 'قيد التجهيز', 'جاهز للاستلام', 'خرج للتوصيل', 'مرفوض', 'ملغى', 'مكتمل']
+        && (request.resource.data.status != 'مكتمل' || existsAfter(/databases/$(db)/documents/sales/$('ord-' + id)));
     }
   }
 }
